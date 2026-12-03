@@ -34,7 +34,13 @@ export type SidebarPermissionResult = {
   printBaoInstalled: boolean;
   orderType: 0 | 1;
   status: 0 | 1;
+  displayText?: string;
 };
+
+export function getTrialRenewalMessage(result: SidebarPermissionResult): string | null {
+  if (!result.printBaoInstalled || result.orderType !== 1 || result.status !== 0) return null;
+  return result.displayText?.trim() ? result.displayText : null;
+}
 
 export type SidebarEntitlement = "allowed" | "install" | "renew";
 
@@ -112,6 +118,7 @@ export async function checkSidebarPermission(token: string, signal?: AbortSignal
     printBaoInstalled: permission.printBaoInstalled,
     orderType: permission.orderType,
     status: permission.status,
+    ...(typeof permission.displayText === "string" ? { displayText: permission.displayText } : {}),
   };
 }
 

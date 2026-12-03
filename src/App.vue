@@ -51,7 +51,7 @@ import {
 } from "./core/batch-print-session.ts";
 import { prepareBatchCandidate } from "./core/batch-candidate-transaction.ts";
 import { generateUuid } from "./core/uuid.ts";
-import { buildSidebarAuthorizationUrl, checkSidebarPermission, classifySidebarPermission, clearSidebarToken, pollSidebarToken,
+import { buildSidebarAuthorizationUrl, checkSidebarPermission, classifySidebarPermission, clearSidebarToken, getTrialRenewalMessage, pollSidebarToken,
   readSidebarAuthCallbackMessage, readSidebarToken, saveSidebarToken, sidebarTokenStorageKey,
   SidebarAuthorizationError } from "./host/sidebar-authorization.ts";
 import {
@@ -173,6 +173,7 @@ const pageUuid = ref("");
 const authState = ref<"checking" | "login" | "authorizing" | "error" | "entitlement" | "verified">("checking");
 const authReason = ref<"missing" | "expired">("missing");
 const authEntitlement = ref<"install" | "renew">("install");
+const trialRenewalMessage = ref<string | null>(null);
 const authError = ref("");
 const authUrl = ref("");
 const customerServiceUrl = "https://applink.feishu.cn/client/helpdesk/open?id=6872956746953736193&extra=%7B%22channel%22%3A14%2C%22created_at%22%3A1625715355%2C%22human_service%22%3Atrue%2C%22scenario_id%22%3A6937961311145984004%2C%22signature%22%3A%22198e2b031c4a268017d1bd7cfd6e7a97584d2b7f%22%7D";
@@ -184,6 +185,11 @@ const authRetryButtonRef = ref<HTMLButtonElement | null>(null);
 const authCloseButtonRef = ref<HTMLButtonElement | null>(null);
 const authEntitlementContactRef = ref<HTMLAnchorElement | null>(null);
 const authEntitlementActionRef = ref<HTMLAnchorElement | null>(null);
+const trialRenewalCloseRef = ref<HTMLButtonElement | null>(null);
+const trialRenewalContactRef = ref<HTMLAnchorElement | null>(null);
+const trialRenewalActionRef = ref<HTMLAnchorElement | null>(null);
+const headerHelpRef = ref<HTMLAnchorElement | null>(null);
+let trialRenewalReturnFocus: HTMLElement | null = null;
 let authController: AbortController | null = null;
 let authRevision = 0;
 let authTenantKey: string | null = null;
@@ -473,6 +479,25 @@ function handleGlobalPointerDown(event: PointerEvent) {
 }
 
 function handleGlobalKeydown(event: KeyboardEvent) {
+  if (authState.value === "verified" && trialRenewalMessage.value) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      closeTrialRenewalNotice();
+      return;
+    }
+    if (event.key === "Tab") {
+      const controls = [trialRenewalCloseRef.value, trialRenewalContactRef.value, trialRenewalActionRef.value]
+        .filter((control): control is HTMLButtonElement | HTMLAnchorElement => control !== null);
+      const activeIndex = controls.findIndex((control) => control === document.activeElement);
+      if (activeIndex < 0 || (event.shiftKey && activeIndex === 0)
+        || (!event.shiftKey && activeIndex === controls.length - 1)) {
+        event.preventDefault();
+        (event.shiftKey ? controls[controls.length - 1] : controls[0])?.focus();
+      }
+    }
+    return;
+  }
   if (authState.value === "entitlement") {
     if (event.key === "Tab") {
       const first = authEntitlementContactRef.value;
@@ -1909,16 +1934,29 @@ function cancelAuthorization() {
   authAttempt = null;
 }
 
+function closeTrialRenewalNotice() {
+  const returnFocus = trialRenewalReturnFocus;
+  trialRenewalReturnFocus = null;
+  trialRenewalMessage.value = null;
+  void nextTick(() => {
+    if (returnFocus?.isConnected) returnFocus.focus();
+    else headerHelpRef.value?.focus();
+  });
+}
+
 async function verifySidebarToken(token: string, tenantKey: string, revision: number, signal: AbortSignal) {
   try {
     const permission = await checkSidebarPermission(token, signal);
-    console.log('permission', permission);
     if (revision !== authRevision || signal.aborted) return;
     authUrl.value = "";
     authError.value = "";
     const entitlement = classifySidebarPermission(permission);
-    if (entitlement === "allowed") authState.value = "verified";
+    if (entitlement === "allowed") {
+      trialRenewalMessage.value = getTrialRenewalMessage(permission);
+      authState.value = "verified";
+    }
     else {
+      trialRenewalMessage.value = null;
       authEntitlement.value = entitlement;
       authState.value = "entitlement";
     }
@@ -1941,6 +1979,7 @@ async function checkStoredSidebarToken() {
   cancelAuthorization();
   authTenantKey = null;
   authState.value = "checking";
+  trialRenewalMessage.value = null;
   authError.value = "";
   const controller = new AbortController();
   authController = controller;
@@ -1999,6 +2038,15 @@ function handleAuthorizationMessage(event: MessageEvent) {
   authState.value = "checking";
   if (attempt.token) void verifySidebarToken(attempt.token, attempt.tenantKey, attempt.revision, attempt.controller.signal);
 }
+
+watch(trialRenewalMessage, async (message) => {
+  if (!message) return;
+  const active = document.activeElement;
+  trialRenewalReturnFocus = active instanceof HTMLElement
+    && !active.closest(".authorization-overlay, .authorization-frame-overlay") ? active : null;
+  await nextTick();
+  trialRenewalCloseRef.value?.focus();
+});
 
 watch(authState, async (state) => {
   await nextTick();
@@ -2338,20 +2386,20 @@ onBeforeUnmount(() => {
 
 <template>
   <main class="app-shell" :class="`surface-${workspaceSurface}`">
-    <header class="app-header" :inert="authState !== 'verified'">
+    <header class="app-header" :inert="authState !== 'verified' || !!trialRenewalMessage">
       <div class="brand-block" aria-label="多维打印">
         <span class="brand-mark" aria-hidden="true">印</span>
         <h1>多维打印</h1>
       </div>
       <nav class="header-links" aria-label="帮助">
-        <a class="button header-link" href="https://ldkj.feishu.cn/docx/GEvudGpzioPbxtxfUxccm1spn7d"
+        <a ref="headerHelpRef" class="button button-secondary header-link" href="https://ldkj.feishu.cn/docx/GEvudGpzioPbxtxfUxccm1spn7d"
           target="_blank" rel="noopener noreferrer">手册</a>
-        <a class="button header-link" :href="customerServiceUrl"
+        <a class="button button-secondary header-link" :href="customerServiceUrl"
           target="_blank" rel="noopener noreferrer">客服</a>
       </nav>
     </header>
 
-    <div v-if="showStatusFeedback" class="status-line" :class="`status-line-${statusLineTone}`" :inert="authState !== 'verified'"
+    <div v-if="showStatusFeedback" class="status-line" :class="`status-line-${statusLineTone}`" :inert="authState !== 'verified' || !!trialRenewalMessage"
       :role="statusLineError ? 'alert' : 'status'" aria-live="polite">
       <svg class="status-indicator" viewBox="0 0 20 20" aria-hidden="true">
         <template v-if="statusLineTone === 'error' || statusLineTone === 'warning'">
@@ -2376,7 +2424,7 @@ onBeforeUnmount(() => {
         @click="retryBatchCandidate">重试批量读取</button>
     </div>
 
-    <section class="workspace" :class="`workspace-${workspaceMode}`" :inert="authState !== 'verified'">
+    <section class="workspace" :class="`workspace-${workspaceMode}`" :inert="authState !== 'verified' || !!trialRenewalMessage">
       <aside class="sidebar" :aria-label="presentation.showTemplateDirectory ? '模板目录' : '编辑操作区'">
         <section v-if="presentation.showTemplateDirectory" class="sidebar-section template-section">
           <div class="sidebar-title-row">
@@ -2640,6 +2688,28 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
+    <section v-if="authState === 'verified' && trialRenewalMessage" class="authorization-overlay trial-renewal-overlay"
+      role="dialog" aria-modal="true" aria-labelledby="trial-renewal-title" aria-describedby="trial-renewal-description">
+      <div class="decision-card">
+        <div class="trial-renewal-header">
+          <h2 id="trial-renewal-title">温馨提示</h2>
+          <button ref="trialRenewalCloseRef" type="button" class="button trial-renewal-close"
+            aria-label="关闭温馨提示" @click="closeTrialRenewalNotice">
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <path d="M5 5l10 10M15 5L5 15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+        <p id="trial-renewal-description" class="trial-renewal-description">{{ trialRenewalMessage }}</p>
+        <div class="decision-actions">
+          <a ref="trialRenewalContactRef" class="button button-outline" :href="customerServiceUrl"
+            target="_blank" rel="noopener noreferrer">联系客服</a>
+          <a ref="trialRenewalActionRef" class="button button-primary" :href="appManageUrl"
+            target="_blank" rel="noopener noreferrer">立即续费</a>
+        </div>
+      </div>
+    </section>
+
     <section v-if="authState === 'authorizing'" class="authorization-frame-overlay" role="dialog"
       aria-modal="true" aria-label="飞书授权登录">
       <div class="authorization-frame-toolbar">
@@ -2788,7 +2858,7 @@ onBeforeUnmount(() => {
 .template-more-button:disabled,
 .data-source-row:disabled,
 .action-menu-item:disabled { cursor: not-allowed; color: var(--ui-text-disabled); background: var(--ui-surface-subtle); border-color: var(--ui-divider); }
-.header-link { display: inline-flex; align-items: center; justify-content: center; background: var(--ui-surface-subtle); color: var(--ui-text-secondary); text-decoration: none; }
+.header-link { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
 .button-primary { border-color: var(--ui-primary); background: var(--ui-primary); color: #fff; }
 .button-primary:hover:not(:disabled) { border-color: var(--ui-primary-hover); background: var(--ui-primary-hover); }
 .button-primary:active:not(:disabled) { border-color: var(--ui-primary-pressed); background: var(--ui-primary-pressed); }
@@ -2957,6 +3027,10 @@ onBeforeUnmount(() => {
 .authorization-overlay .decision-actions a.button { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
 .authorization-overlay { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center; box-sizing: border-box; width: 100vw; max-width: 100vw; padding: 20px; background: rgba(31, 35, 41, .46); }
 .authorization-overlay .decision-card { box-sizing: border-box; width: min(420px, 100%); min-width: 0; }
+.trial-renewal-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.trial-renewal-close { display: inline-grid; place-items: center; flex: 0 0 32px; width: 32px; min-height: 32px; padding: 0; color: var(--ui-text-secondary); }
+.trial-renewal-close svg { width: 16px; height: 16px; }
+.trial-renewal-description { white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 560px) {
   .authorization-overlay .decision-card { width: calc(100vw - 40px); max-width: calc(100vw - 40px); }
 }
