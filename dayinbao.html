@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>飞书授权</title>
+    <style>
+      * { box-sizing: border-box; }
+      body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 16px; background: #fff; color: #111; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }
+      .card { width: min(400px, 100%); min-height: 258px; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 32px; border: 1px solid #e0e3e8; border-radius: 14px; }
+      .icon { width: 64px; height: 64px; display: grid; place-items: center; margin-bottom: 22px; border: 3px solid #efcfcb; border-radius: 50%; color: #bb2920; }
+      .icon::before { content: ""; width: 24px; height: 24px; border: 3px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
+      .card[data-state="success"] .icon { border-color: #cce8d2; color: #238443; }
+      .card[data-state="success"] .icon::before { content: "✓"; width: auto; height: auto; border: 0; font-size: 36px; font-weight: 600; line-height: 1; animation: none; }
+      .card[data-state="failure"] .icon::before { content: "×"; width: auto; height: auto; border: 0; font-size: 42px; font-weight: 400; line-height: 1; animation: none; }
+      h1 { margin: 0 0 24px; font-size: 22px; line-height: 30px; font-weight: 700; }
+      button { width: 100%; min-height: 46px; border: 0; border-radius: 10px; background: #15171b; color: #fff; font: inherit; font-size: 15px; font-weight: 600; cursor: pointer; }
+      button:hover { background: #30333a; }
+      button:focus-visible { outline: 3px solid #3370ff; outline-offset: 3px; }
+      @keyframes spin { to { transform: rotate(360deg); } }
+      @media (prefers-reduced-motion: reduce) { .icon::before { animation: none; } }
+    </style>
+  </head>
+  <body>
+    <main class="card" data-state="loading" aria-labelledby="authorization-status">
+      <div class="icon" aria-hidden="true"></div>
+      <h1 id="authorization-status" role="status" aria-live="polite">授权中</h1>
+      <button id="return-button" type="button">返回</button>
+    </main>
+    <script type="module">
+	const API_URL = "https://bitable-print.lundong.com.cn/bitable/print/authorization/sidebar/code";
+export const MESSAGE_TYPE = "duowei-sidebar-auth-callback";
+
+export function buildCodeExchangeUrl(code, uuid) {
+  const url = new URL(API_URL);
+  url.searchParams.set("code", code);
+  url.searchParams.set("uuid", uuid);
+  return url.toString();
+}
+
+export async function exchangeCode(code, uuid, fetchImpl, signal) {
+  const response = await fetchImpl(buildCodeExchangeUrl(code, uuid), { signal });
+  if (!response.ok) return false;
+  const body = await response.json();
+  return body?.code === 0;
+}
+
+export function createCallbackSession({ href, fetchImpl, replaceUrl, render, notify, goBack }) {
+  const url = new URL(href);
+  const code = url.searchParams.get("code")?.trim() || "";
+  const uuid = url.searchParams.get("uuid")?.trim() || "";
+  let outcome = "cancel";
+  let returned = false;
+  const controller = new AbortController();
+
+  function send(phase) {
+    notify({ type: MESSAGE_TYPE, phase, outcome, uuid });
+  }
+
+  async function start() {
+    url.searchParams.delete("code");
+    if (code) replaceUrl(url.pathname + url.search + url.hash);
+    if (!code || !uuid) {
+      outcome = "failure";
+      render(outcome);
+      send("status");
+      return;
+    }
+    render("loading");
+    try {
+      outcome = await exchangeCode(code, uuid, fetchImpl, controller.signal) ? "success" : "failure";
+    } catch {
+      outcome = "failure";
+    }
+    if (returned) return;
+    render(outcome);
+    send("status");
+  }
+
+  function returnToSidebar() {
+    if (returned) return;
+    returned = true;
+    controller.abort();
+    send("return");
+    goBack();
+  }
+
+  return { start, returnToSidebar, getOutcome: () => outcome };
+}
+
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  const card = document.querySelector(".card");
+  const title = document.getElementById("authorization-status");
+  const session = createCallbackSession({
+    href: window.location.href,
+    fetchImpl: window.fetch.bind(window),
+    replaceUrl: (url) => window.history.replaceState(null, "", url),
+    render: (state) => {
+      card.dataset.state = state;
+      title.textContent = state === "success" ? "授权成功" : state === "failure" ? "授权失败" : "授权中";
+    },
+    notify: (message) => {
+      if (window.parent !== window) window.parent.postMessage(message, "*");
+    },
+    goBack: () => {
+      if (window.parent === window) window.history.back();
+    },
+  });
+  document.getElementById("return-button").addEventListener("click", session.returnToSidebar);
+  void session.start();
+}
+
+	</script>
+  </body>
+</html>

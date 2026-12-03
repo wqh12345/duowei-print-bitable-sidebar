@@ -51,6 +51,9 @@ import {
 } from "./core/batch-print-session.ts";
 import { prepareBatchCandidate } from "./core/batch-candidate-transaction.ts";
 import { generateUuid } from "./core/uuid.ts";
+import { buildSidebarAuthorizationUrl, checkSidebarPermission, classifySidebarPermission, clearSidebarToken, pollSidebarToken,
+  readSidebarAuthCallbackMessage, readSidebarToken, saveSidebarToken, sidebarTokenStorageKey,
+  SidebarAuthorizationError } from "./host/sidebar-authorization.ts";
 import {
   createBatchRetryRequest,
   isBatchRetryRequestCurrent,
@@ -166,6 +169,34 @@ const status = ref("正在读取当前记录…");
 const statusTone = ref<FeedbackTone>("progress");
 const error = ref("");
 const busy = ref(false);
+const pageUuid = ref("");
+const authState = ref<"checking" | "login" | "authorizing" | "error" | "entitlement" | "verified">("checking");
+const authReason = ref<"missing" | "expired">("missing");
+const authEntitlement = ref<"install" | "renew">("install");
+const authError = ref("");
+const authUrl = ref("");
+const customerServiceUrl = "https://applink.feishu.cn/client/helpdesk/open?id=6872956746953736193&extra=%7B%22channel%22%3A14%2C%22created_at%22%3A1625715355%2C%22human_service%22%3Atrue%2C%22scenario_id%22%3A6937961311145984004%2C%22signature%22%3A%22198e2b031c4a268017d1bd7cfd6e7a97584d2b7f%22%7D";
+const appManageUrl = "https://ldkj.feishu.cn/admin/appCenter/manage/cli_9feb186350fe900e";
+const authFrameRef = ref<HTMLIFrameElement | null>(null);
+const authInstallLinkRef = ref<HTMLAnchorElement | null>(null);
+const authLoginButtonRef = ref<HTMLButtonElement | null>(null);
+const authRetryButtonRef = ref<HTMLButtonElement | null>(null);
+const authCloseButtonRef = ref<HTMLButtonElement | null>(null);
+const authEntitlementContactRef = ref<HTMLAnchorElement | null>(null);
+const authEntitlementActionRef = ref<HTMLAnchorElement | null>(null);
+let authController: AbortController | null = null;
+let authRevision = 0;
+let authTenantKey: string | null = null;
+type AuthAttempt = {
+  uuid: string;
+  tenantKey: string;
+  revision: number;
+  controller: AbortController;
+  outcome: "pending" | "success" | "failure";
+  returned: boolean;
+  token: string | null;
+};
+let authAttempt: AuthAttempt | null = null;
 const savingTemplate = ref(false);
 const batchSavePreviewPending = ref(false);
 // 多维表格编辑权限（Base 级）：默认按可编辑放行，探测完成后才置灰，避免 host 抖动把插件锁死
@@ -194,7 +225,6 @@ let resolveDesignerReady: (() => void) | undefined;
 let templateManagementReturnFocus: HTMLElement | null = null;
 let explicitLayeringMutation = false;
 const readyPromise = new Promise<void>((resolve) => { resolveDesignerReady = resolve; });
-
 /**
  * 状态条的唯一写入口。
  * 警告/错误上屏后会被 gate 锁住，随后的进度文案不会把它顶掉，
@@ -443,6 +473,46 @@ function handleGlobalPointerDown(event: PointerEvent) {
 }
 
 function handleGlobalKeydown(event: KeyboardEvent) {
+  if (authState.value === "entitlement") {
+    if (event.key === "Tab") {
+      const first = authEntitlementContactRef.value;
+      const last = authEntitlementActionRef.value;
+      const active = document.activeElement;
+      if (event.shiftKey && (active === first || !(active instanceof HTMLElement)
+        || !active.closest(".authorization-overlay"))) {
+        event.preventDefault();
+        last?.focus();
+      } else if (!event.shiftKey && (active === last || !(active instanceof HTMLElement)
+        || !active.closest(".authorization-overlay"))) {
+        event.preventDefault();
+        first?.focus();
+      }
+    }
+    if (event.key === "Escape") event.stopImmediatePropagation();
+    return;
+  }
+  if (authState.value === "login" || authState.value === "error" || authState.value === "authorizing") {
+    if (event.key === "Tab") {
+      const active = document.activeElement;
+      const outside = !(active instanceof HTMLElement)
+        || !active.closest(".authorization-overlay, .authorization-frame-overlay");
+      if (authState.value === "login") {
+        if (event.shiftKey && (active === authInstallLinkRef.value || outside)) {
+          event.preventDefault();
+          authLoginButtonRef.value?.focus();
+        } else if (!event.shiftKey && (active === authLoginButtonRef.value || outside)) {
+          event.preventDefault();
+          authInstallLinkRef.value?.focus();
+        }
+      } else if (outside) {
+        event.preventDefault();
+        if (authState.value === "authorizing") authCloseButtonRef.value?.focus();
+        else authRetryButtonRef.value?.focus();
+      }
+    }
+    if (event.key === "Escape") event.stopImmediatePropagation();
+    return;
+  }
   if (event.key !== "Escape") return;
   if (templateManagementDialog.value && !busy.value) closeTemplateManagementDialog();
   else closeTransientMenus();
@@ -1832,7 +1902,147 @@ function requestExitBatch() {
   }
   void exitBatchMode();
 }
+function cancelAuthorization() {
+  authRevision += 1;
+  authController?.abort();
+  authController = null;
+  authAttempt = null;
+}
 
+async function verifySidebarToken(token: string, tenantKey: string, revision: number, signal: AbortSignal) {
+  try {
+    const permission = await checkSidebarPermission(token, signal);
+    console.log('permission', permission);
+    if (revision !== authRevision || signal.aborted) return;
+    authUrl.value = "";
+    authError.value = "";
+    const entitlement = classifySidebarPermission(permission);
+    if (entitlement === "allowed") authState.value = "verified";
+    else {
+      authEntitlement.value = entitlement;
+      authState.value = "entitlement";
+    }
+  } catch (cause) {
+    if (revision !== authRevision || signal.aborted) return;
+    authUrl.value = "";
+    if (cause instanceof SidebarAuthorizationError && cause.code === 99991663) {
+      clearSidebarToken(window.localStorage, tenantKey);
+      authReason.value = "expired";
+      authError.value = "";
+      authState.value = "login";
+      return;
+    }
+    authError.value = cause instanceof SidebarAuthorizationError ? cause.message : "授权验证失败，请检查网络后重试";
+    authState.value = "error";
+  }
+}
+
+async function checkStoredSidebarToken() {
+  cancelAuthorization();
+  authTenantKey = null;
+  authState.value = "checking";
+  authError.value = "";
+  const controller = new AbortController();
+  authController = controller;
+  const revision = authRevision;
+  try {
+    const tenantKey = await bitable.bridge.getTenantKey();
+    if (revision !== authRevision || controller.signal.aborted) return;
+    sidebarTokenStorageKey(tenantKey);
+    authTenantKey = tenantKey;
+    const token = readSidebarToken(window.localStorage, tenantKey);
+    if (!token) {
+      authReason.value = "missing";
+      authState.value = "login";
+      return;
+    }
+    await verifySidebarToken(token, tenantKey, revision, controller.signal);
+  } catch {
+    if (revision !== authRevision || controller.signal.aborted) return;
+    authError.value = "无法获取租户信息，请重试";
+    authState.value = "error";
+  }
+}
+
+function closeFeishuLogin() {
+  cancelAuthorization();
+  authUrl.value = "";
+  authState.value = "login";
+}
+
+function handleAuthorizationMessage(event: MessageEvent) {
+  const attempt = authAttempt;
+  if (!attempt || authState.value !== "authorizing" || attempt.revision !== authRevision) return;
+  const message = readSidebarAuthCallbackMessage(event, authFrameRef.value?.contentWindow ?? null, attempt.uuid);
+  if (!message) return;
+  if (message.phase === "status") {
+    if (message.outcome === "failure") {
+      attempt.outcome = "failure";
+      attempt.controller.abort();
+      if (attempt.token) {
+        clearSidebarToken(window.localStorage, attempt.tenantKey);
+        attempt.token = null;
+      }
+    } else if (message.outcome === "success") {
+      attempt.outcome = "success";
+    }
+    return;
+  }
+  if (message.outcome !== "success" || attempt.outcome === "failure") {
+    closeFeishuLogin();
+    if (message.outcome === "failure") authError.value = "授权失败，请重新登录";
+    return;
+  }
+  attempt.outcome = "success";
+  attempt.returned = true;
+  authUrl.value = "";
+  authState.value = "checking";
+  if (attempt.token) void verifySidebarToken(attempt.token, attempt.tenantKey, attempt.revision, attempt.controller.signal);
+}
+
+watch(authState, async (state) => {
+  await nextTick();
+  if (state === "login") authLoginButtonRef.value?.focus();
+  if (state === "error") authRetryButtonRef.value?.focus();
+  if (state === "authorizing") authCloseButtonRef.value?.focus();
+  if (state === "entitlement") authEntitlementContactRef.value?.focus();
+});
+
+function feishuLogin() {
+  if (authState.value === "authorizing") return;
+  const tenantKey = authTenantKey;
+  if (!tenantKey) {
+    authError.value = "无法获取租户信息，请重试";
+    authState.value = "error";
+    return;
+  }
+  cancelAuthorization();
+  const uuid = generateUuid();
+  const controller = new AbortController();
+  authController = controller;
+  const revision = authRevision;
+  const attempt: AuthAttempt = { uuid, tenantKey, revision, controller, outcome: "pending", returned: false, token: null };
+  authAttempt = attempt;
+  authError.value = "";
+  authUrl.value = buildSidebarAuthorizationUrl(uuid);
+  authState.value = "authorizing";
+  void (async () => {
+    try {
+      const token = await pollSidebarToken(uuid, controller.signal);
+      if (revision !== authRevision || controller.signal.aborted) return;
+      saveSidebarToken(window.localStorage, attempt.tenantKey, token);
+      attempt.token = token;
+      if (attempt.returned && attempt.outcome === "success") {
+        await verifySidebarToken(token, attempt.tenantKey, revision, controller.signal);
+      }
+    } catch (cause) {
+      if (revision !== authRevision || controller.signal.aborted) return;
+      authUrl.value = "";
+      authError.value = cause instanceof SidebarAuthorizationError ? cause.message : "获取登录结果失败，请重新登录";
+      authState.value = "login";
+    }
+  })();
+}
 async function resolveDecision(decision: "save" | "discard" | "cancel") {
   const action = decisionDialog.value;
   decisionDialog.value = null;
@@ -2054,6 +2264,9 @@ async function refreshEditPermission() {
 }
 
 onMounted(() => {
+  pageUuid.value = generateUuid();
+  void checkStoredSidebarToken();
+  window.addEventListener("message", handleAuthorizationMessage);
   window.addEventListener("duowei-print:designer-load-error", handleDesignerLoadError);
   window.addEventListener("unhandledrejection", handleUnhandledResourceRejection, true);
   document.addEventListener("pointerdown", handleGlobalPointerDown);
@@ -2101,6 +2314,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  cancelAuthorization();
+  window.removeEventListener("message", handleAuthorizationMessage);
   window.removeEventListener("duowei-print:designer-load-error", handleDesignerLoadError);
   window.removeEventListener("unhandledrejection", handleUnhandledResourceRejection, true);
   document.removeEventListener("pointerdown", handleGlobalPointerDown);
@@ -2123,14 +2338,20 @@ onBeforeUnmount(() => {
 
 <template>
   <main class="app-shell" :class="`surface-${workspaceSurface}`">
-    <header class="app-header">
+    <header class="app-header" :inert="authState !== 'verified'">
       <div class="brand-block" aria-label="多维打印">
         <span class="brand-mark" aria-hidden="true">印</span>
         <h1>多维打印</h1>
       </div>
+      <nav class="header-links" aria-label="帮助">
+        <a class="button header-link" href="https://ldkj.feishu.cn/docx/GEvudGpzioPbxtxfUxccm1spn7d"
+          target="_blank" rel="noopener noreferrer">手册</a>
+        <a class="button header-link" :href="customerServiceUrl"
+          target="_blank" rel="noopener noreferrer">客服</a>
+      </nav>
     </header>
 
-    <div v-if="showStatusFeedback" class="status-line" :class="`status-line-${statusLineTone}`"
+    <div v-if="showStatusFeedback" class="status-line" :class="`status-line-${statusLineTone}`" :inert="authState !== 'verified'"
       :role="statusLineError ? 'alert' : 'status'" aria-live="polite">
       <svg class="status-indicator" viewBox="0 0 20 20" aria-hidden="true">
         <template v-if="statusLineTone === 'error' || statusLineTone === 'warning'">
@@ -2155,7 +2376,7 @@ onBeforeUnmount(() => {
         @click="retryBatchCandidate">重试批量读取</button>
     </div>
 
-    <section class="workspace" :class="`workspace-${workspaceMode}`">
+    <section class="workspace" :class="`workspace-${workspaceMode}`" :inert="authState !== 'verified'">
       <aside class="sidebar" :aria-label="presentation.showTemplateDirectory ? '模板目录' : '编辑操作区'">
         <section v-if="presentation.showTemplateDirectory" class="sidebar-section template-section">
           <div class="sidebar-title-row">
@@ -2383,8 +2604,53 @@ onBeforeUnmount(() => {
       </section>
     </section>
 
+    <section v-if="authState === 'checking'" class="authorization-overlay" role="status" aria-live="polite">
+      <div class="decision-card"><p>正在验证登录状态…</p></div>
+    </section>
+
+    <section v-if="authState === 'login' || authState === 'error'" class="authorization-overlay"
+      role="dialog" aria-modal="true" aria-labelledby="authorization-title" aria-describedby="authorization-description">
+      <div class="decision-card">
+        <h2 id="authorization-title">温馨提示</h2>
+        <p id="authorization-description">{{ authState === 'error' ? '授权验证失败，请重试' : authReason === 'expired'
+          ? '用户的登录失效，重新请授权登录，才能正常使用功能' : '请先安装打印宝应用。安装完成后，重新打开多维打印并授权登录，即可使用' }}</p>
+        <p v-if="authError" class="authorization-error" role="alert">{{ authError }}</p>
+        <div class="decision-actions">
+          <a v-if="authState === 'login'" ref="authInstallLinkRef" class="button button-outline" href="https://app.feishu.cn/app/cli_9feb186350fe900e"
+            target="_blank" rel="noopener noreferrer">安装应用</a>
+          <button v-if="authState === 'error'" ref="authRetryButtonRef" type="button" class="button button-primary"
+            @click="checkStoredSidebarToken">重试</button>
+          <button v-else ref="authLoginButtonRef" type="button" class="button button-primary" @click="feishuLogin">登录</button>
+        </div>
+      </div>
+    </section>
+
+    <section v-if="authState === 'entitlement'" class="authorization-overlay"
+      role="dialog" aria-modal="true" aria-labelledby="entitlement-title" aria-describedby="entitlement-description">
+      <div class="decision-card">
+        <h2 id="entitlement-title">温馨提示</h2>
+        <p id="entitlement-description">{{ authEntitlement === 'install'
+          ? '请先安装打印宝应用并购买多维表格边栏插件套餐，才能正常使用功能' : '您当前使用的多维表格边栏插件套餐已过期或多维表格边栏插件套餐未购买' }}</p>
+        <div class="decision-actions">
+          <a ref="authEntitlementContactRef" class="button button-outline" :href="customerServiceUrl"
+            target="_blank" rel="noopener noreferrer">联系客服</a>
+          <a ref="authEntitlementActionRef" class="button button-primary" :href="appManageUrl"
+            target="_blank" rel="noopener noreferrer">{{ authEntitlement === 'install' ? '安装应用' : '立即续费' }}</a>
+        </div>
+      </div>
+    </section>
+
+    <section v-if="authState === 'authorizing'" class="authorization-frame-overlay" role="dialog"
+      aria-modal="true" aria-label="飞书授权登录">
+      <div class="authorization-frame-toolbar">
+        <span>正在等待飞书授权…</span>
+        <button ref="authCloseButtonRef" type="button" class="button button-outline" @click="closeFeishuLogin">关闭</button>
+      </div>
+      <iframe ref="authFrameRef" class="authorization-frame" :src="authUrl" title="飞书授权登录" id="authUrl"/>
+    </section>
+
     <section
-      v-if="templateManagementDialog"
+      v-if="templateManagementDialog && authState === 'verified'"
       class="decision-overlay"
       role="dialog"
       aria-modal="true"
@@ -2418,7 +2684,7 @@ onBeforeUnmount(() => {
     </section>
 
     <section
-      v-if="decisionDialog"
+      v-if="decisionDialog && authState === 'verified'"
       class="decision-overlay"
       role="dialog"
       aria-modal="true"
@@ -2485,6 +2751,7 @@ onBeforeUnmount(() => {
 .brand-block { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .brand-mark { width: 22px; height: 22px; display: grid; place-items: center; flex: 0 0 22px; border-radius: 5px; background: var(--ui-primary); color: #fff; font-size: 11px; font-weight: 700; }
 .brand-block h1 { margin: 0; font-size: 15px; line-height: 22px; font-weight: 600; white-space: nowrap; }
+.header-links { display: flex; align-items: center; gap: 6px; margin-left: auto; }
 .workspace-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .batch-layout-switch { display: inline-flex; align-items: center; gap: 2px; min-height: 30px; padding: 2px; border: 1px solid var(--ui-divider); border-radius: 6px; background: var(--ui-surface-subtle); }
 .batch-layout-switch > span { padding: 0 6px; color: var(--ui-text-tertiary); font-size: 10px; white-space: nowrap; }
@@ -2521,6 +2788,7 @@ onBeforeUnmount(() => {
 .template-more-button:disabled,
 .data-source-row:disabled,
 .action-menu-item:disabled { cursor: not-allowed; color: var(--ui-text-disabled); background: var(--ui-surface-subtle); border-color: var(--ui-divider); }
+.header-link { display: inline-flex; align-items: center; justify-content: center; background: var(--ui-surface-subtle); color: var(--ui-text-secondary); text-decoration: none; }
 .button-primary { border-color: var(--ui-primary); background: var(--ui-primary); color: #fff; }
 .button-primary:hover:not(:disabled) { border-color: var(--ui-primary-hover); background: var(--ui-primary-hover); }
 .button-primary:active:not(:disabled) { border-color: var(--ui-primary-pressed); background: var(--ui-primary-pressed); }
@@ -2686,6 +2954,16 @@ onBeforeUnmount(() => {
 .decision-card h2 { margin: 0; font-size: 16px; font-weight: 600; }
 .decision-card p { margin: 10px 0 20px; color: var(--ui-text-secondary); font-size: 13px; line-height: 1.6; }
 .decision-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.authorization-overlay .decision-actions a.button { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
+.authorization-overlay { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center; box-sizing: border-box; width: 100vw; max-width: 100vw; padding: 20px; background: rgba(31, 35, 41, .46); }
+.authorization-overlay .decision-card { box-sizing: border-box; width: min(420px, 100%); min-width: 0; }
+@media (max-width: 560px) {
+  .authorization-overlay .decision-card { width: calc(100vw - 40px); max-width: calc(100vw - 40px); }
+}
+.authorization-error { color: var(--ui-danger) !important; }
+.authorization-frame-overlay { position: fixed; inset: 0; z-index: 100; display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; background: var(--ui-surface); }
+.authorization-frame-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 45px; padding: 6px 12px; border-bottom: 1px solid var(--ui-divider); color: var(--ui-text-secondary); }
+.authorization-frame { display: block; width: 100%; height: 100%; min-width: 0; border: 0; background: var(--ui-surface); }
 .template-management-card { width: min(400px, 100%); }
 .template-name-field { display: grid; gap: 7px; margin: -4px 0 20px; color: var(--ui-text-secondary); font-size: 12px; }
 .template-name-input { width: 100%; height: 34px; border: 1px solid var(--ui-border); border-radius: 6px; padding: 0 10px; background: #fff; color: var(--ui-text); font: inherit; font-size: 13px; outline: none; }
@@ -2706,7 +2984,6 @@ onBeforeUnmount(() => {
 }
 @media (max-width: 560px) {
   .app-shell { min-width: 320px; }
-  .brand-block h1 { display: none; }
   .workspace, .workspace-edit { grid-template-columns: 148px minmax(0, 1fr); }
   .workspace-toolbar { flex-wrap: wrap; }
   .workspace-actions .button { padding: 0 6px; font-size: 12px; }
