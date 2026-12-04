@@ -102,7 +102,7 @@ test("CT-UX-09: App exposes one edit action and one save action per active surfa
   assert.equal(editActions.length, 1);
   assert.equal(saveActions.length, 1, "both edit surfaces share the same mutually exclusive workspace toolbar");
   assert.equal(backActions.length, 1);
-  const appHeader = source.match(/<header class="app-header">[\s\S]*?<\/header>/)?.[0] ?? "";
+  const appHeader = source.match(/<header class="app-header"[^>]*>[\s\S]*?<\/header>/)?.[0] ?? "";
   assert.match(appHeader, /多维打印/);
   assert.doesNotMatch(appHeader, /requestLoadRecords\(true\)/);
   assert.match(source, /class="workspace-actions"[\s\S]*?presentation\.showBack[\s\S]*?savingTemplate \? '保存中…' : '保存模板'[\s\S]*?<\/div>/);

@@ -38,7 +38,7 @@ export type SidebarPermissionResult = {
 };
 
 export function getTrialRenewalMessage(result: SidebarPermissionResult): string | null {
-  if (!result.printBaoInstalled || result.orderType !== 1 || result.status !== 0) return null;
+  if (!result.printBaoInstalled || result.status !== 0) return null;
   return result.displayText?.trim() ? result.displayText : null;
 }
 

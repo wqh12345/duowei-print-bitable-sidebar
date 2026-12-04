@@ -175,6 +175,7 @@ const authReason = ref<"missing" | "expired">("missing");
 const authEntitlement = ref<"install" | "renew">("install");
 const trialRenewalMessage = ref<string | null>(null);
 const authError = ref("");
+const authErrorKind = ref<"general" | "permissions">("general");
 const authUrl = ref("");
 const customerServiceUrl = "https://applink.feishu.cn/client/helpdesk/open?id=6872956746953736193&extra=%7B%22channel%22%3A14%2C%22created_at%22%3A1625715355%2C%22human_service%22%3Atrue%2C%22scenario_id%22%3A6937961311145984004%2C%22signature%22%3A%22198e2b031c4a268017d1bd7cfd6e7a97584d2b7f%22%7D";
 const appManageUrl = "https://ldkj.feishu.cn/admin/appCenter/manage/cli_9feb186350fe900e";
@@ -182,6 +183,7 @@ const authFrameRef = ref<HTMLIFrameElement | null>(null);
 const authInstallLinkRef = ref<HTMLAnchorElement | null>(null);
 const authLoginButtonRef = ref<HTMLButtonElement | null>(null);
 const authRetryButtonRef = ref<HTMLButtonElement | null>(null);
+const authPermissionContactRef = ref<HTMLAnchorElement | null>(null);
 const authCloseButtonRef = ref<HTMLButtonElement | null>(null);
 const authEntitlementContactRef = ref<HTMLAnchorElement | null>(null);
 const authEntitlementActionRef = ref<HTMLAnchorElement | null>(null);
@@ -528,6 +530,16 @@ function handleGlobalKeydown(event: KeyboardEvent) {
         } else if (!event.shiftKey && (active === authLoginButtonRef.value || outside)) {
           event.preventDefault();
           authInstallLinkRef.value?.focus();
+        }
+      } else if (authState.value === "error" && authErrorKind.value === "permissions") {
+        const first = authPermissionContactRef.value;
+        const last = authRetryButtonRef.value;
+        if (event.shiftKey && (active === first || outside)) {
+          event.preventDefault();
+          last?.focus();
+        } else if (!event.shiftKey && (active === last || outside)) {
+          event.preventDefault();
+          first?.focus();
         }
       } else if (outside) {
         event.preventDefault();
@@ -1967,10 +1979,12 @@ async function verifySidebarToken(token: string, tenantKey: string, revision: nu
       clearSidebarToken(window.localStorage, tenantKey);
       authReason.value = "expired";
       authError.value = "";
+      authErrorKind.value = "general";
       authState.value = "login";
       return;
     }
-    authError.value = cause instanceof SidebarAuthorizationError ? cause.message : "授权验证失败，请检查网络后重试";
+    authError.value = "权限校验失败，请稍后重试";
+    authErrorKind.value = "permissions";
     authState.value = "error";
   }
 }
@@ -1981,6 +1995,7 @@ async function checkStoredSidebarToken() {
   authState.value = "checking";
   trialRenewalMessage.value = null;
   authError.value = "";
+  authErrorKind.value = "general";
   const controller = new AbortController();
   authController = controller;
   const revision = authRevision;
@@ -1999,8 +2014,13 @@ async function checkStoredSidebarToken() {
   } catch {
     if (revision !== authRevision || controller.signal.aborted) return;
     authError.value = "无法获取租户信息，请重试";
+    authErrorKind.value = "general";
     authState.value = "error";
   }
+}
+
+function reloadCurrentPage() {
+  window.location.reload();
 }
 
 function closeFeishuLogin() {
@@ -2051,7 +2071,10 @@ watch(trialRenewalMessage, async (message) => {
 watch(authState, async (state) => {
   await nextTick();
   if (state === "login") authLoginButtonRef.value?.focus();
-  if (state === "error") authRetryButtonRef.value?.focus();
+  if (state === "error") {
+    if (authErrorKind.value === "permissions") authPermissionContactRef.value?.focus();
+    else authRetryButtonRef.value?.focus();
+  }
   if (state === "authorizing") authCloseButtonRef.value?.focus();
   if (state === "entitlement") authEntitlementContactRef.value?.focus();
 });
@@ -2393,9 +2416,9 @@ onBeforeUnmount(() => {
       </div>
       <nav class="header-links" aria-label="帮助">
         <a ref="headerHelpRef" class="button button-secondary header-link" href="https://ldkj.feishu.cn/docx/GEvudGpzioPbxtxfUxccm1spn7d"
-          target="_blank" rel="noopener noreferrer">手册</a>
+          target="_blank" rel="noopener noreferrer">操作手册</a>
         <a class="button button-secondary header-link" :href="customerServiceUrl"
-          target="_blank" rel="noopener noreferrer">客服</a>
+          target="_blank" rel="noopener noreferrer">联系客服</a>
       </nav>
     </header>
 
@@ -2660,15 +2683,20 @@ onBeforeUnmount(() => {
       role="dialog" aria-modal="true" aria-labelledby="authorization-title" aria-describedby="authorization-description">
       <div class="decision-card">
         <h2 id="authorization-title">温馨提示</h2>
-        <p id="authorization-description">{{ authState === 'error' ? '授权验证失败，请重试' : authReason === 'expired'
-          ? '用户的登录失效，重新请授权登录，才能正常使用功能' : '请先安装打印宝应用。安装完成后，重新打开多维打印并授权登录，即可使用' }}</p>
-        <p v-if="authError" class="authorization-error" role="alert">{{ authError }}</p>
+        <p id="authorization-description">{{ authState === 'error'
+          ? authErrorKind === 'permissions' ? '权限校验失败，请稍后重试' : '授权验证失败，请重试' : authReason === 'expired'
+          ? '用户的登录失效，重新请授权登录，才能正常使用功能' : '打印宝应用须由应用管理员安装。若尚未安装，请联系应用管理员完成安装，随后重新打开打印宝并授权登录；若已安装，可直接授权登录。' }}</p>
+        <p v-if="authError && authErrorKind !== 'permissions'" class="authorization-error" role="alert">{{ authError }}</p>
         <div class="decision-actions">
           <a v-if="authState === 'login'" ref="authInstallLinkRef" class="button button-outline" href="https://app.feishu.cn/app/cli_9feb186350fe900e"
             target="_blank" rel="noopener noreferrer">安装应用</a>
-          <button v-if="authState === 'error'" ref="authRetryButtonRef" type="button" class="button button-primary"
+          <a v-if="authState === 'error' && authErrorKind === 'permissions'" ref="authPermissionContactRef"
+            class="button button-outline" :href="customerServiceUrl" target="_blank" rel="noopener noreferrer">联系客服</a>
+          <button v-if="authState === 'error' && authErrorKind === 'permissions'" ref="authRetryButtonRef" type="button" class="button button-primary"
+            @click="reloadCurrentPage">重新加载</button>
+          <button v-else-if="authState === 'error'" ref="authRetryButtonRef" type="button" class="button button-primary"
             @click="checkStoredSidebarToken">重试</button>
-          <button v-else ref="authLoginButtonRef" type="button" class="button button-primary" @click="feishuLogin">登录</button>
+          <button v-else-if="authState === 'login'" ref="authLoginButtonRef" type="button" class="button button-primary" @click="feishuLogin">登录</button>
         </div>
       </div>
     </section>
@@ -3029,6 +3057,8 @@ onBeforeUnmount(() => {
 .authorization-overlay .decision-card { box-sizing: border-box; width: min(420px, 100%); min-width: 0; }
 .trial-renewal-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .trial-renewal-close { display: inline-grid; place-items: center; flex: 0 0 32px; width: 32px; min-height: 32px; padding: 0; color: var(--ui-text-secondary); }
+.authorization-overlay .decision-actions .button:focus-visible,
+.trial-renewal-close:focus-visible { outline: none; }
 .trial-renewal-close svg { width: 16px; height: 16px; }
 .trial-renewal-description { white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 560px) {
